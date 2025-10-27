@@ -1,0 +1,116 @@
+const express = require("express");
+const axios = require("axios");
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const NUM_SEATS = 8;
+const LOCK_DURATION_MS = 60 * 1000;
+
+const seats = {};
+for (let i = 1; i <= NUM_SEATS; i++) {
+  seats[String(i)] = { status: "available", lockExpiresAt: null, lockTimer: null };
+}
+
+function releaseLock(id, reason = "timeout") {
+  const seat = seats[id];
+  if (!seat || seat.status !== "locked") return;
+  if (seat.lockTimer) clearTimeout(seat.lockTimer);
+  seat.status = "available";
+  seat.lockExpiresAt = null;
+  seat.lockTimer = null;
+  console.log(`Seat ${id} lock released (${reason}).`);
+}
+
+app.use(express.json());
+
+app.get("/seats", (req, res) => {
+  const out = {};
+  for (const id of Object.keys(seats)) {
+    out[id] = { status: seats[id].status };
+    if (seats[id].status === "locked") {
+      out[id].lockExpiresAt = seats[id].lockExpiresAt;
+    }
+  }
+  res.json(out);
+});
+
+app.post("/lock/:id", (req, res) => {
+  const id = String(req.params.id);
+  const seat = seats[id];
+  if (!seat) return res.status(404).json({ message: `Seat ${id} does not exist` });
+
+  if (seat.status === "booked")
+    return res.status(400).json({ message: `Seat ${id} is already booked` });
+
+  if (seat.status === "locked")
+    return res.status(400).json({ message: `Seat ${id} is already locked` });
+
+  seat.status = "locked";
+  seat.lockExpiresAt = Date.now() + LOCK_DURATION_MS;
+
+  if (seat.lockTimer) clearTimeout(seat.lockTimer);
+  seat.lockTimer = setTimeout(() => releaseLock(id, "auto-expire"), LOCK_DURATION_MS);
+
+  console.log(`Seat ${id} locked; expires in ${LOCK_DURATION_MS / 1000}s.`);
+  res.json({ message: `Seat ${id} locked successfully. Confirm within 1 minute.` });
+});
+
+app.post("/confirm/:id", (req, res) => {
+  const id = String(req.params.id);
+  const seat = seats[id];
+  if (!seat) return res.status(404).json({ message: `Seat ${id} does not exist` });
+
+  if (seat.status !== "locked")
+    return res.status(400).json({ message: "Seat is not locked and cannot be booked" });
+
+  if (seat.lockExpiresAt && Date.now() > seat.lockExpiresAt) {
+    releaseLock(id, "expired-before-confirm");
+    return res.status(400).json({ message: "Lock expired; cannot confirm" });
+  }
+
+  if (seat.lockTimer) clearTimeout(seat.lockTimer);
+  seat.status = "booked";
+  seat.lockExpiresAt = null;
+  seat.lockTimer = null;
+
+  console.log(`Seat ${id} booked successfully!`);
+  res.json({ message: `Seat ${id} booked successfully!` });
+});
+
+app.post("/unlock/:id", (req, res) => {
+  const id = String(req.params.id);
+  const seat = seats[id];
+  if (!seat) return res.status(404).json({ message: `Seat ${id} does not exist` });
+  releaseLock(id, "manual");
+  res.json({ message: `Seat ${id} unlocked (if it was locked).` });
+});
+
+app.get("/test", async (req, res) => {
+  const seatId = 5;
+  console.log("\n--- Simulating Concurrent Lock Attempts ---");
+  const promises = Array.from({ length: 5 }, () =>
+    axios.post(`http://localhost:${PORT}/lock/${seatId}`).catch((e) => e.response?.data)
+  );
+  const results = await Promise.all(promises);
+  console.log(results);
+
+  console.log("\n--- Confirming Locked Seat ---");
+  const confirm = await axios
+    .post(`http://localhost:${PORT}/confirm/${seatId}`)
+    .then((r) => r.data)
+    .catch((e) => e.response?.data);
+  console.log(confirm);
+
+  console.log("\n--- Confirming Unlocked Seat 2 ---");
+  const confirm2 = await axios
+    .post(`http://localhost:${PORT}/confirm/2`)
+    .then((r) => r.data)
+    .catch((e) => e.response?.data);
+  console.log(confirm2);
+
+  res.json({ locks: results, confirm, confirm2 });
+});
+
+app.listen(PORT, () =>
+  console.log(`Server running at ➜  http://localhost:${PORT}`)
+);
